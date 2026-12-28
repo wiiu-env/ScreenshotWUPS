@@ -8,7 +8,8 @@ endif
 
 TOPDIR ?= $(CURDIR)
 
-include $(DEVKITPRO)/wups/share/wups_rules
+WUPS_ROOT ?= $(DEVKITPRO)/wups
+include $(WUPS_ROOT)/share/wups_rules
 
 WUT_ROOT := $(DEVKITPRO)/wut
 WUMS_ROOT := $(DEVKITPRO)/wums
@@ -22,19 +23,19 @@ WUMS_ROOT := $(DEVKITPRO)/wums
 #-------------------------------------------------------------------------------
 TARGET		:=	screenshot
 BUILD		:=	build
-SOURCES		:=	src src/utils src/fs
+SOURCES		:=	src src/utils
 DATA		:=	data
-INCLUDES	:=	src
+INCLUDES	:=	src vendor/mbedtls/include
 
 #-------------------------------------------------------------------------------
 # options for code generation
 #-------------------------------------------------------------------------------
-CFLAGS	:=	-Wall -O3 -ffunction-sections \
+CFLAGS	:=	-Wall -Os -ffunction-sections -fdata-sections \
 			$(MACHDEP)
 
 CFLAGS	+=	$(INCLUDE) -D__WIIU__ -D__WUT__ -D__WUPS__ 
 
-CXXFLAGS	:= $(CFLAGS) -std=c++20
+CXXFLAGS	:= $(CFLAGS) -std=c++20 -include tls_build.h
 
 ASFLAGS	:=	-g $(ARCH)
 LDFLAGS	=	-g $(ARCH) $(RPXSPECS) -Wl,-Map,$(notdir $*.map) -T$(WUMS_ROOT)/share/libmappedmemory.ld $(WUPSSPECS)
@@ -49,7 +50,7 @@ CXXFLAGS += -DDEBUG -DVERBOSE_DEBUG -g
 CFLAGS += -DDEBUG -DVERBOSE_DEBUG -g
 endif
 
-LIBS	:= -lwups -lwut -lgd -lpng -lturbojpeg -lz -lnotifications -lmappedmemory
+LIBS	:= -lwups -lmbedtls -lmbedx509 -lmbedcrypto -lwut -lgd -lpng -lturbojpeg -lz -lnotifications -lmappedmemory
 
 #-------------------------------------------------------------------------------
 # list of directories containing libraries, this must be the top level
@@ -100,7 +101,7 @@ export INCLUDE	:=	$(foreach dir,$(INCLUDES),-I$(CURDIR)/$(dir)) \
 			$(foreach dir,$(LIBDIRS),-I$(dir)/include) \
 			-I$(CURDIR)/$(BUILD)
 
-export LIBPATHS	:=	$(foreach dir,$(LIBDIRS),-L$(dir)/lib)
+export LIBPATHS	:= -L$(CURDIR)/vendor/mbedtls/library 	$(foreach dir,$(LIBDIRS),-L$(dir)/lib)
 
 .PHONY: $(BUILD) clean all
 
@@ -108,11 +109,13 @@ export LIBPATHS	:=	$(foreach dir,$(LIBDIRS),-L$(dir)/lib)
 all: $(BUILD)
 
 $(BUILD):
+	$(MAKE) -C vendor/mbedtls/library static CC="$(CC)" AR="$(AR)" CFLAGS="$(MACHDEP) -D__WIIU__ -Os -ffunction-sections -fdata-sections -I$(CURDIR)/src -include tls_build.h"
 	@$(shell [ ! -d $(BUILD) ] && mkdir -p $(BUILD))
 	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile
 
 #-------------------------------------------------------------------------------
 clean:
+	$(MAKE) -C vendor/mbedtls/library clean
 	@echo clean ...
 	@rm -fr $(BUILD) $(TARGET).wps $(TARGET).elf
 
@@ -129,6 +132,8 @@ all	:	$(OUTPUT).wps
 
 $(OUTPUT).wps	:	$(OUTPUT).elf
 $(OUTPUT).elf	:	$(OFILES)
+# Keep the per-pixel capture loop optimized for speed.
+screenshot_utils.o: CXXFLAGS += -O3
 
 $(OFILES_SRC)	: $(HFILES_BIN)
 

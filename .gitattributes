@@ -1,0 +1,5 @@
+*.sh text eol=lf
+Makefile text eol=lf
+*.inc text eol=lf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf

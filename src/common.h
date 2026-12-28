@@ -1,6 +1,7 @@
 #pragma once
 
 #include <coreinit/time.h>
+#include <atomic>
 
 #define WIIU_SCREENSHOT_PATH "fs:/vol/external01/wiiu/screenshots/"
 
@@ -23,6 +24,8 @@ enum ScreenshotState {
 };
 
 struct ScreenshotStateInfo {
-    ScreenshotState state;
+    std::atomic<ScreenshotState> state;
     OSCalendarTime time;
+    uint32_t uploadPair;
+    int64_t requestedMs;
 };

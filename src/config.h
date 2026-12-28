@@ -2,7 +2,7 @@
 #include <wups/button_combo/defines.h>
 
 #define ENABLED_CONFIG_DEFAULT                true
-#define FORMAT_CONFIG_DEFAULT                 IMAGE_OUTPUT_FORMAT_JPEG
+#define FORMAT_CONFIG_DEFAULT                 IMAGE_OUTPUT_FORMAT_PNG
 #define QUALITY_CONFIG_DEFAULT                90
 #define SCREEN_CONFIG_DEFAULT                 IMAGE_SOURCE_TV_AND_DRC
 #define BUTTON_COMBO_CONFIG_DEFAULT           ((WUPSButtonCombo_Buttons) (WUPS_BUTTON_COMBO_BUTTON_TV | WUPS_BUTTON_COMBO_BUTTON_LEFT))

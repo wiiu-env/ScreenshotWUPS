@@ -1,4 +1,9 @@
+#include "sd_warmup.h"
+#include "tv_input.h"
+#include "discord.h"
+#include "runtime_options.h"
 #include "config.h"
+#include "main.h"
 #include "common.h"
 #include "retain_vars.hpp"
 #include "screenshot_utils.h"
@@ -90,6 +95,7 @@ namespace {
 WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle rootHandle);
 
 void ConfigMenuClosedCallback() {
+    ScreenshotInput::configuring.store(false);
     WUPSStorageError storageRes;
     if ((storageRes = WUPSStorageAPI::SaveStorage()) != WUPS_STORAGE_ERROR_SUCCESS) {
         DEBUG_FUNCTION_LINE_ERR("Failed to close storage %s (%d)", WUPSStorageAPI::GetStatusStr(storageRes).data(), storageRes);
@@ -110,6 +116,21 @@ void InitConfig() {
     WUPSStorageError storageRes;
     if ((storageRes = WUPSStorageAPI::GetOrStoreDefault(ENABLED_CONFIG_STRING, gEnabled, ENABLED_CONFIG_DEFAULT)) != WUPS_STORAGE_ERROR_SUCCESS) {
         DEBUG_FUNCTION_LINE_ERR("Failed to GetOrStoreDefault value %s (%d)", WUPSStorageAPI::GetStatusStr(storageRes).data(), storageRes);
+    }
+
+    uint32_t mode = RuntimeOptions::FromFile;
+    if (WUPSStorageAPI::GetOrStoreDefault<uint32_t>("performanceLog",mode,0u) == WUPS_STORAGE_ERROR_SUCCESS)
+        RuntimeOptions::setMode(mode);
+
+    uint32_t warm = 0, seconds = 0;
+    if (WUPSStorageAPI::GetOrStoreDefault<uint32_t>("sdWarmMode",warm,0u)==WUPS_STORAGE_ERROR_SUCCESS)
+        RuntimeOptions::warmMode.store(warm<=RuntimeOptions::Off ? warm : 0u);
+    if (WUPSStorageAPI::GetOrStoreDefault<uint32_t>("sdWarmDelay",seconds,0u)==WUPS_STORAGE_ERROR_SUCCESS)
+        RuntimeOptions::warmDelay.store(RuntimeOptions::validDelay(seconds));
+
+    bool share = false;
+    if (WUPSStorageAPI::GetOrStoreDefault("discordCommunity", share, false) == WUPS_STORAGE_ERROR_SUCCESS) {
+        Discord::setEnabled(share);
     }
 
     if ((storageRes = WUPSStorageAPI::GetOrStoreDefault(FORMAT_CONFIG_STRING, gOutputFormat, FORMAT_CONFIG_DEFAULT)) != WUPS_STORAGE_ERROR_SUCCESS) {
@@ -182,7 +203,7 @@ void InitConfig() {
     }
 
     if (gOutputFormat >= 3) {
-        gOutputFormat = IMAGE_OUTPUT_FORMAT_JPEG;
+        gOutputFormat = FORMAT_CONFIG_DEFAULT;
     }
     if (gQuality < 10) {
         gQuality = 10;
@@ -199,11 +220,27 @@ void InitConfig() {
 void multipleValueItemCallback(ConfigItemMultipleValues *item, uint32_t newValue) {
     if (item && item->identifier) {
         DEBUG_FUNCTION_LINE("New value in %s changed: %d", item->identifier, newValue);
-        if (std::string_view(item->identifier) == FORMAT_CONFIG_STRING) {
+        const std::string_view key(item->identifier);
+        if (key=="sdWarmMode" || key=="sdWarmDelay") {
+            if (key=="sdWarmMode") {
+                if (newValue>RuntimeOptions::Off) newValue=0;
+                RuntimeOptions::warmMode.store(newValue);
+                if (newValue==RuntimeOptions::Off) SDWarmup::pending.cancel();
+            } else {
+                newValue=RuntimeOptions::validDelay(newValue);
+                RuntimeOptions::warmDelay.store(newValue);
+            }
+            if (WUPSStorageAPI::Store(item->identifier,newValue)!=WUPS_STORAGE_ERROR_SUCCESS)
+                DEBUG_FUNCTION_LINE_ERR("Failed to store warmup preference");
+        } else if (key == "performanceLog") {
+            RuntimeOptions::setMode(newValue);
+            if (WUPSStorageAPI::Store(item->identifier,RuntimeOptions::logMode.load()) != WUPS_STORAGE_ERROR_SUCCESS)
+                DEBUG_FUNCTION_LINE_ERR("Failed to store performance log preference");
+        } else if (std::string_view(item->identifier) == FORMAT_CONFIG_STRING) {
             gOutputFormat = (ImageOutputFormatEnum) newValue;
 
             if (gOutputFormat >= 3) {
-                gOutputFormat = IMAGE_OUTPUT_FORMAT_JPEG;
+                gOutputFormat = FORMAT_CONFIG_DEFAULT;
             }
 
             WUPSStorageError err;
@@ -229,7 +266,7 @@ void integerRangeItemCallback(ConfigItemIntegerRange *item, int32_t newValue) {
     if (item && item->identifier) {
         DEBUG_FUNCTION_LINE("New value in %s changed: %d", item->identifier, newValue);
         if (std::string_view(item->identifier) == QUALITY_CONFIG_STRING) {
-            gQuality = (ImageOutputFormatEnum) newValue;
+            gQuality = newValue;
 
             if (gQuality < 10) {
                 gQuality = 10;
@@ -250,12 +287,18 @@ void boolItemCallback(ConfigItemBoolean *item, bool newValue) {
         DEBUG_FUNCTION_LINE("New value in %s changed: %d", item->identifier, newValue);
         if (std::string_view(item->identifier) == ENABLED_CONFIG_STRING) {
             gEnabled = newValue;
+            if (!gEnabled) SDWarmup::pending.cancel();
             if (gEnabled) {
                 InitNotificationModule();
             }
             WUPSStorageError err;
             if ((err = WUPSStorageAPI::Store(item->identifier, gEnabled)) != WUPS_STORAGE_ERROR_SUCCESS) {
                 DEBUG_FUNCTION_LINE_ERR("Failed to store item %s (newValue: %d): %s", item->identifier, gEnabled, WUPSStorageAPI::GetStatusStr(err).data());
+            }
+        } else if (std::string_view(item->identifier) == "discordCommunity") {
+            Discord::setEnabled(newValue);
+            if (WUPSStorageAPI::Store(item->identifier, newValue) != WUPS_STORAGE_ERROR_SUCCESS) {
+                DEBUG_FUNCTION_LINE_ERR("Failed to persist Discord setting");
             }
         } else if (std::string_view(item->identifier) == RESERVED_BIT_USAGE_CONFIG_STRING) {
             gReservedBitUsage = newValue;
@@ -282,6 +325,7 @@ void buttonComboItemChanged(ConfigItemButtonCombo *item, uint32_t newValue) {
 }
 
 WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle rootHandle) {
+    ScreenshotInput::configuring.store(true);
     try {
         WUPSConfigCategory root = WUPSConfigCategory(rootHandle);
 
@@ -289,6 +333,29 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
                                                "Enabled",
                                                ENABLED_CONFIG_DEFAULT, gEnabled,
                                                &boolItemCallback));
+
+        root.add(WUPSConfigItemBoolean::Create("discordCommunity",
+                                               "Auto-upload screenshots",
+                                               false, Discord::enabled(),
+                                               &boolItemCallback));
+
+        constexpr WUPSConfigItemMultipleValues::ValuePair logOptions[] = {
+                {RuntimeOptions::FromFile, "Use config.ini"},
+                {RuntimeOptions::On, "On"},
+                {RuntimeOptions::Off, "Off"},
+        };
+        root.add(WUPSConfigItemMultipleValues::CreateFromValue("sdWarmMode",
+                "SD warmup", RuntimeOptions::FromFile, RuntimeOptions::warmMode.load(),
+                logOptions, &multipleValueItemCallback));
+        constexpr WUPSConfigItemMultipleValues::ValuePair delays[] = {
+                {0, "Use config.ini"}, {15, "15 seconds"}, {30, "30 seconds"},
+                {45, "45 seconds"}, {60, "60 seconds"}, {90, "90 seconds"}
+        };
+        root.add(WUPSConfigItemMultipleValues::CreateFromValue("sdWarmDelay",
+                "Warmup delay", 0u, RuntimeOptions::warmDelay.load(), delays, &multipleValueItemCallback));
+        root.add(WUPSConfigItemMultipleValues::CreateFromValue("performanceLog",
+                "Performance logging", RuntimeOptions::FromFile, RuntimeOptions::logMode.load(),
+                logOptions, &multipleValueItemCallback));
 
         root.add(WUPSConfigItemButtonCombo::Create(BUTTON_COMBO_CONFIG_STRING,
                                                    "Button combo",
@@ -329,6 +396,7 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
                                                &boolItemCallback));
 
     } catch (std::exception &e) {
+        ScreenshotInput::configuring.store(false);
         OSReport("Exception: %s\n", e.what());
         return WUPSCONFIG_API_CALLBACK_RESULT_ERROR;
     }
